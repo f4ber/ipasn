@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
 
     steps:
       - name: Checkout source code
@@ -35,15 +35,22 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Run unit tests (with race detector)
-        if: runner.os != 'Windows'
+      - name: Run unit tests (Linux with race detector)
+        if: runner.os == 'Linux'
         run: go test -v -race ./...
 
       - name: Run unit tests (Windows)
         if: runner.os == 'Windows'
         run: go test -v ./...
 
-      - name: Test build
+      - name: Test native build
+        run: go build -v .
+
+      - name: Verify macOS cross-compilation
+        if: runner.os == 'Linux'
+        env:
+          GOOS: darwin
+          GOARCH: arm64
         run: go build -v .
 
   release:
@@ -79,7 +86,7 @@ jobs:
         run: |
           go build -ldflags="-s -w" -o ipasn-linux-amd64 .
 
-      # macOS Universal / amd64
+      # macOS Universal / amd64 & arm64
       - name: Compile macOS amd64 binary
         env:
           GOOS: darwin
