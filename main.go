@@ -101,18 +101,11 @@ func findCoveringPrefix(ip net.IP) (ASNInfo, bool) {
 	return ASNInfo{}, false
 }
 
-// ColorScheme содержит ANSI-цвета оформления.
+// ColorScheme содержит ANSI-цвета только для доменов и IP-адресов.
 type ColorScheme struct {
-	Reset   string
-	Dim     string
-	Gray    string
-	Red     string
-	Green   string
-	Yellow  string
-	Cyan    string
-	Magenta string
-	White   string
-	Bold    string
+	Reset  string
+	Domain string
+	IP     string
 }
 
 func initColors(enabled bool) ColorScheme {
@@ -120,20 +113,13 @@ func initColors(enabled bool) ColorScheme {
 		return ColorScheme{}
 	}
 	return ColorScheme{
-		Reset:   "\033[0m",
-		Dim:     "\033[2m",
-		Gray:    "\033[90m",
-		Red:     "\033[1;31m",
-		Green:   "\033[1;32m",
-		Yellow:  "\033[1;33m",
-		Cyan:    "\033[1;36m",
-		Magenta: "\033[1;35m",
-		White:   "\033[1;37m",
-		Bold:    "\033[1m",
+		Reset:  "\033[0m",
+		Domain: "\033[1;36m", // Яркий бирюзовый (Bold Cyan)
+		IP:     "\033[1;32m", // Яркий зеленый (Bold Green)
 	}
 }
 
-// enableWindowsVT включает поддержку виртуального терминала (ANSI-цветов) в консоли Windows.
+// enableWindowsVT включает поддержку ANSI в консоли Windows.
 func enableWindowsVT() {
 	kernel32 := syscall.NewLazyDLL("kernel32.dll")
 	setConsoleMode := kernel32.NewProc("SetConsoleMode")
@@ -160,7 +146,6 @@ func isTerminal(f *os.File) bool {
 // ProgressTracker отвечает за динамический прогресс-бар и лог текущего действия.
 type ProgressTracker struct {
 	enabled bool
-	colors  ColorScheme
 	mu      sync.Mutex
 	lastLen int
 }
@@ -189,19 +174,14 @@ func (p *ProgressTracker) Update(current, total int, message string) {
 		}
 	}
 
-	c := p.colors
-	bar := c.Green + strings.Repeat("█", filled) + c.Gray + strings.Repeat("░", barWidth-filled) + c.Reset
-	pctStr := fmt.Sprintf("%s%3d%%%s", c.Yellow, pct, c.Reset)
-
-	rawLine := fmt.Sprintf("[%s] %3d%% | %s", strings.Repeat("█", filled)+strings.Repeat("░", barWidth-filled), pct, message)
+	bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
+	rawLine := fmt.Sprintf("[%s] %3d%% | %s", bar, pct, message)
 	rawRunes := []rune(rawLine)
 	if len(rawRunes) > 85 {
 		message = string([]rune(message)[:len([]rune(message))-(len(rawRunes)-82)]) + "..."
-		rawLine = fmt.Sprintf("[%s] %3d%% | %s", strings.Repeat("█", filled)+strings.Repeat("░", barWidth-filled), pct, message)
+		rawLine = fmt.Sprintf("[%s] %3d%% | %s", bar, pct, message)
 		rawRunes = []rune(rawLine)
 	}
-
-	displayLine := fmt.Sprintf("%s[%s%s] %s %s|%s %s%s%s", c.Gray, c.Reset, bar, pctStr, c.Gray, c.Reset, c.Cyan, message, c.Reset)
 
 	pad := ""
 	if len(rawRunes) < p.lastLen {
@@ -209,7 +189,7 @@ func (p *ProgressTracker) Update(current, total int, message string) {
 	}
 	p.lastLen = len(rawRunes)
 
-	fmt.Fprintf(os.Stderr, "\r%s%s", displayLine, pad)
+	fmt.Fprintf(os.Stderr, "\r%s%s", rawLine, pad)
 }
 
 func (p *ProgressTracker) Clear() {
@@ -254,17 +234,14 @@ func main() {
 
 	enableWindowsVT()
 
-	// Цвета включены, если не задан флаг -no-color, переменная NO_COLOR и вывод в терминал
 	colorsEnabled := !noColor && os.Getenv("NO_COLOR") == "" && !jsonOut
 	if !isTerminal(os.Stdout) && !jsonOut {
-		// При перенаправлении в файл отключаем цвет
 		colorsEnabled = false
 	}
 	colors := initColors(colorsEnabled)
 
 	tracker := &ProgressTracker{
 		enabled: !noProgress && isTerminal(os.Stderr),
-		colors:  initColors(!noColor && os.Getenv("NO_COLOR") == ""),
 	}
 
 	args := flag.Args()
@@ -285,7 +262,7 @@ func main() {
 				results = append(results, res)
 			} else {
 				if i > 0 {
-					fmt.Println(colors.Gray + strings.Repeat("-", 60) + colors.Reset)
+					fmt.Println(strings.Repeat("-", 60))
 				}
 				printResult(res, colors)
 			}
@@ -308,14 +285,15 @@ func main() {
 
 	scanner := bufio.NewScanner(os.Stdin)
 	if isInteractive {
-		fmt.Printf("%sУтилита определения IP, IPv4-префикса и AS по домену или URL%s\n", colors.Bold, colors.Reset)
-		fmt.Printf("%sДля выхода нажмите Enter на пустой строке или Ctrl+C.%s\n\n", colors.Gray, colors.Reset)
+		fmt.Println("Утилита определения IP, IPv4-префикса и AS по домену или URL")
+		fmt.Println("Для выхода нажмите Enter на пустой строке или Ctrl+C.")
+		fmt.Println()
 	}
 
 	var pipedResults []LookupResult
 	for {
 		if isInteractive {
-			fmt.Printf("%sВведите домен или URL: %s", colors.Yellow, colors.Reset)
+			fmt.Print("Введите домен или URL: ")
 		}
 		if !scanner.Scan() {
 			break
@@ -359,23 +337,23 @@ func main() {
 func printResult(res LookupResult, c ColorScheme) {
 	if res.Error != "" {
 		if res.Domain != "" {
-			fmt.Fprintf(os.Stderr, "%sДомен:       %s%s%s\n", c.Gray, c.Cyan, res.Domain, c.Reset)
+			fmt.Fprintf(os.Stderr, "Домен:       %s%s%s\n", c.Domain, res.Domain, c.Reset)
 		}
-		fmt.Fprintf(os.Stderr, "%sОшибка:      %s%s%s\n", c.Red, c.Bold, res.Error, c.Reset)
+		fmt.Fprintf(os.Stderr, "Ошибка:      %s\n", res.Error)
 		return
 	}
 
-	fmt.Printf("%sДомен:       %s%s%s\n", c.Gray, c.Cyan, res.Domain, c.Reset)
+	fmt.Printf("Домен:       %s%s%s\n", c.Domain, res.Domain, c.Reset)
 	for idx, rec := range res.Records {
 		indent := ""
 		if len(res.Records) > 1 {
 			indent = "  "
-			fmt.Printf("%s  [%d]%s\n", c.Gray, idx+1, c.Reset)
+			fmt.Printf("  [%d]\n", idx+1)
 		}
-		fmt.Printf("%s%sIP:          %s%s%s\n", indent, c.Gray, c.Green, rec.IP, c.Reset)
-		fmt.Printf("%s%sIPv4 Prefix: %s%s%s\n", indent, c.Gray, c.Yellow, rec.Prefix, c.Reset)
-		fmt.Printf("%s%sAS Number:   %s%s%s\n", indent, c.Gray, c.Magenta, rec.ASN, c.Reset)
-		fmt.Printf("%s%sAS Name:     %s%s%s\n", indent, c.Gray, c.White, rec.ASName, c.Reset)
+		fmt.Printf("%sIP:          %s%s%s\n", indent, c.IP, rec.IP, c.Reset)
+		fmt.Printf("%sIPv4 Prefix: %s\n", indent, rec.Prefix)
+		fmt.Printf("%sAS Number:   %s\n", indent, rec.ASN)
+		fmt.Printf("%sAS Name:     %s\n", indent, rec.ASName)
 	}
 }
 
@@ -686,7 +664,7 @@ func lookupRIPEStat(ctx context.Context, v4 net.IP) (ASNInfo, error) {
 	if err != nil {
 		return ASNInfo{}, err
 	}
-	req.Header.Set("User-Agent", "ipasn-cli/1.3")
+	req.Header.Set("User-Agent", "ipasn-cli/1.4")
 
 	client := &http.Client{Timeout: 4 * time.Second}
 	resp, err := client.Do(req)
