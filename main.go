@@ -7,230 +7,60 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
-	"unsafe"
 )
-
-// ASNInfo хранит информацию о маршрутизации IPv4-адреса.
-type ASNInfo struct {
-	IP     string `json:"ip"`
-	Prefix string `json:"ipv4_prefix"`
-	ASN    string `json:"as_number"`
-	ASName string `json:"as_name"`
-	Source string `json:"source,omitempty"`
-}
-
-// LookupResult хранит итоговый результат для одного введенного значения.
-type LookupResult struct {
-	Input   string    `json:"input"`
-	Domain  string    `json:"domain"`
-	Records []ASNInfo `json:"records,omitempty"`
-	Error   string    `json:"error,omitempty"`
-}
-
-// CachedPrefix хранит уже определенный BGP-префикс для быстрого повторного использования.
-type CachedPrefix struct {
-	Net     *net.IPNet
-	Info    ASNInfo
-	MaskLen int
-}
-
-var (
-	prefixCacheLock sync.RWMutex
-	prefixCache     []CachedPrefix
-)
-
-func addPrefixToCache(info ASNInfo) {
-	if info.Prefix == "" || info.Prefix == "не определен" || info.ASN == "" || info.ASN == "не определен" {
-		return
-	}
-	_, ipnet, err := net.ParseCIDR(info.Prefix)
-	if err != nil {
-		return
-	}
-	maskLen, _ := ipnet.Mask.Size()
-
-	prefixCacheLock.Lock()
-	defer prefixCacheLock.Unlock()
-
-	for _, cp := range prefixCache {
-		if cp.Net.String() == ipnet.String() {
-			return
-		}
-	}
-	prefixCache = append(prefixCache, CachedPrefix{
-		Net:     ipnet,
-		Info:    info,
-		MaskLen: maskLen,
-	})
-}
-
-func findCoveringPrefix(ip net.IP) (ASNInfo, bool) {
-	prefixCacheLock.RLock()
-	defer prefixCacheLock.RUnlock()
-
-	bestMask := -1
-	var best CachedPrefix
-	found := false
-
-	for _, cp := range prefixCache {
-		if cp.Net.Contains(ip) {
-			if cp.MaskLen > bestMask {
-				bestMask = cp.MaskLen
-				best = cp
-				found = true
-			}
-		}
-	}
-
-	if found {
-		info := best.Info
-		info.IP = ip.String()
-		info.Source = "prefix-cache (" + best.Net.String() + ")"
-		return info, true
-	}
-	return ASNInfo{}, false
-}
-
-// ColorScheme содержит ANSI-цвета только для доменов и IP-адресов.
-type ColorScheme struct {
-	Reset  string
-	Domain string
-	IP     string
-}
-
-func initColors(enabled bool) ColorScheme {
-	if !enabled {
-		return ColorScheme{}
-	}
-	return ColorScheme{
-		Reset:  "\033[0m",
-		Domain: "\033[1;36m", // Яркий бирюзовый (Bold Cyan)
-		IP:     "\033[1;32m", // Яркий зеленый (Bold Green)
-	}
-}
-
-// enableWindowsVT включает поддержку ANSI в консоли Windows.
-func enableWindowsVT() {
-	kernel32 := syscall.NewLazyDLL("kernel32.dll")
-	setConsoleMode := kernel32.NewProc("SetConsoleMode")
-	getConsoleMode := kernel32.NewProc("GetConsoleMode")
-
-	for _, fd := range []uintptr{os.Stdout.Fd(), os.Stderr.Fd()} {
-		var mode uint32
-		r, _, _ := getConsoleMode.Call(fd, uintptr(unsafe.Pointer(&mode)))
-		if r != 0 {
-			const enableVirtualTerminalProcessing = 0x0004
-			setConsoleMode.Call(fd, uintptr(mode|enableVirtualTerminalProcessing))
-		}
-	}
-}
-
-func isTerminal(f *os.File) bool {
-	stat, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (stat.Mode() & os.ModeCharDevice) != 0
-}
-
-// ProgressTracker отвечает за динамический прогресс-бар и лог текущего действия.
-type ProgressTracker struct {
-	enabled bool
-	mu      sync.Mutex
-	lastLen int
-}
-
-func (p *ProgressTracker) Update(current, total int, message string) {
-	if !p.enabled {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	pct := 0
-	if total > 0 {
-		pct = (current * 100) / total
-		if pct > 100 {
-			pct = 100
-		}
-	}
-
-	barWidth := 14
-	filled := 0
-	if total > 0 {
-		filled = (current * barWidth) / total
-		if filled > barWidth {
-			filled = barWidth
-		}
-	}
-
-	bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
-	rawLine := fmt.Sprintf("[%s] %3d%% | %s", bar, pct, message)
-	rawRunes := []rune(rawLine)
-	if len(rawRunes) > 85 {
-		message = string([]rune(message)[:len([]rune(message))-(len(rawRunes)-82)]) + "..."
-		rawLine = fmt.Sprintf("[%s] %3d%% | %s", bar, pct, message)
-		rawRunes = []rune(rawLine)
-	}
-
-	pad := ""
-	if len(rawRunes) < p.lastLen {
-		pad = strings.Repeat(" ", p.lastLen-len(rawRunes))
-	}
-	p.lastLen = len(rawRunes)
-
-	fmt.Fprintf(os.Stderr, "\r%s%s", rawLine, pad)
-}
-
-func (p *ProgressTracker) Clear() {
-	if !p.enabled {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.lastLen > 0 {
-		fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", p.lastLen+15))
-		p.lastLen = 0
-	}
-}
 
 func main() {
 	var (
-		jsonOut    bool
-		firstOnly  bool
-		noProgress bool
-		noColor    bool
-		timeout    time.Duration
+		jsonOut     bool
+		firstOnly   bool
+		noProgress  bool
+		noColor     bool
+		showVersion bool
+		ipv4Only    bool
+		ipv6Only    bool
+		concurrency int
+		timeout     time.Duration
 	)
 
 	flag.BoolVar(&jsonOut, "json", false, "Вывод результата в формате JSON")
-	flag.BoolVar(&firstOnly, "first", false, "Показывать только первый найденный IPv4-адрес")
+	flag.BoolVar(&firstOnly, "first", false, "Показывать только первый найденный IP-адрес для каждого домена")
 	flag.BoolVar(&noProgress, "no-progress", false, "Отключить прогресс-бар и лог действий")
 	flag.BoolVar(&noColor, "no-color", false, "Отключить цветовое выделение вывода")
-	flag.DurationVar(&timeout, "timeout", 10*time.Second, "Таймаут на запросы (например, 5s, 10s)")
+	flag.BoolVar(&ipv4Only, "4", false, "Разрешать только IPv4-адреса")
+	flag.BoolVar(&ipv6Only, "6", false, "Разрешать только IPv6-адреса")
+	flag.IntVar(&concurrency, "concurrency", 8, "Количество параллельных потоков обработки")
+	flag.DurationVar(&timeout, "timeout", 10*time.Second, "Таймаут на сетевые запросы (например, 5s, 15s)")
+	flag.BoolVar(&showVersion, "version", false, "Показать версию утилиты")
+
 	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "ipasn v%s — Определение IP, BGP-префикса и AS по домену или URL\n\n", Version)
 		fmt.Fprintf(os.Stderr, "Использование:\n")
 		fmt.Fprintf(os.Stderr, "  ipasn [флаги] <домен или URL> [домен2 ...]\n\n")
-		fmt.Fprintf(os.Stderr, "Если аргументы не переданы, утилита запустится в интерактивном режиме.\n\n")
 		fmt.Fprintf(os.Stderr, "Примеры:\n")
 		fmt.Fprintf(os.Stderr, "  ipasn ya.ru\n")
 		fmt.Fprintf(os.Stderr, "  ipasn https://habr.com/ru/articles/\n")
 		fmt.Fprintf(os.Stderr, "  ipasn -first meduza.io\n")
-		fmt.Fprintf(os.Stderr, "  ipasn -json google.com cloudflare.com\n\n")
+		fmt.Fprintf(os.Stderr, "  ipasn -6 google.com\n")
+		fmt.Fprintf(os.Stderr, "  ipasn -json ya.ru cloudflare.com\n\n")
 		fmt.Fprintf(os.Stderr, "Флаги:\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+
+	if showVersion {
+		fmt.Printf("ipasn version %s\n", Version)
+		return
+	}
+
+	if concurrency < 1 {
+		concurrency = 1
+	}
 
 	enableWindowsVT()
 
@@ -246,46 +76,40 @@ func main() {
 
 	args := flag.Args()
 	if len(args) > 0 {
-		results := make([]LookupResult, 0, len(args))
+		results := processTargetsConcurrently(args, firstOnly, ipv4Only, ipv6Only, timeout, concurrency, tracker)
+		tracker.Clear()
+
 		hasErr := false
-		for i, raw := range args {
-			targetPrefix := ""
-			if len(args) > 1 {
-				targetPrefix = fmt.Sprintf("[%d/%d] ", i+1, len(args))
-			}
-			res := processTarget(raw, firstOnly, timeout, tracker, targetPrefix)
-			tracker.Clear()
-			if res.Error != "" {
-				hasErr = true
-			}
-			if jsonOut {
-				results = append(results, res)
-			} else {
-				if i > 0 {
-					fmt.Println(strings.Repeat("-", 60))
-				}
-				printResult(res, colors)
-			}
-		}
 		if jsonOut {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetIndent("", "  ")
 			enc.SetEscapeHTML(false)
 			_ = enc.Encode(results)
+		} else {
+			for i, res := range results {
+				if i > 0 {
+					fmt.Println(strings.Repeat("-", 60))
+				}
+				printResult(res, colors)
+				if res.Error != "" {
+					hasErr = true
+				}
+			}
 		}
+
 		if hasErr {
 			os.Exit(1)
 		}
 		return
 	}
 
-	// Интерактивный режим
+	// Интерактивный режим или чтение из pipe/stdin
 	stat, _ := os.Stdin.Stat()
 	isInteractive := (stat.Mode() & os.ModeCharDevice) != 0
 
 	scanner := bufio.NewScanner(os.Stdin)
 	if isInteractive {
-		fmt.Println("Утилита определения IP, IPv4-префикса и AS по домену или URL")
+		fmt.Printf("ipasn v%s — Определение IP, префикса и AS по домену или URL\n", Version)
 		fmt.Println("Для выхода нажмите Enter на пустой строке или Ctrl+C.")
 		fmt.Println()
 	}
@@ -309,8 +133,9 @@ func main() {
 			break
 		}
 
-		res := processTarget(line, firstOnly, timeout, tracker, "")
+		res := processSingleTarget(line, firstOnly, ipv4Only, ipv6Only, timeout, tracker, "")
 		tracker.Clear()
+
 		if jsonOut && !isInteractive {
 			pipedResults = append(pipedResults, res)
 		} else if jsonOut {
@@ -334,33 +159,41 @@ func main() {
 	}
 }
 
-func printResult(res LookupResult, c ColorScheme) {
-	if res.Error != "" {
-		if res.Domain != "" {
-			fmt.Fprintf(os.Stderr, "Домен:       %s%s%s\n", c.Domain, res.Domain, c.Reset)
-		}
-		fmt.Fprintf(os.Stderr, "Ошибка:      %s\n", res.Error)
-		return
+// processTargetsConcurrently обрабатывает список целей параллельно с сохранением порядка следования.
+func processTargetsConcurrently(targets []string, firstOnly, ipv4Only, ipv6Only bool, timeout time.Duration, concurrency int, tracker *ProgressTracker) []LookupResult {
+	results := make([]LookupResult, len(targets))
+
+	if len(targets) <= 1 {
+		results[0] = processSingleTarget(targets[0], firstOnly, ipv4Only, ipv6Only, timeout, tracker, "")
+		return results
 	}
 
-	fmt.Printf("Домен:       %s%s%s\n", c.Domain, res.Domain, c.Reset)
-	for idx, rec := range res.Records {
-		indent := ""
-		if len(res.Records) > 1 {
-			indent = "  "
-			fmt.Printf("  [%d]\n", idx+1)
-		}
-		fmt.Printf("%sIP:          %s%s%s\n", indent, c.IP, rec.IP, c.Reset)
-		fmt.Printf("%sIPv4 Prefix: %s\n", indent, rec.Prefix)
-		fmt.Printf("%sAS Number:   %s\n", indent, rec.ASN)
-		fmt.Printf("%sAS Name:     %s\n", indent, rec.ASName)
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+
+	for i, raw := range targets {
+		wg.Add(1)
+		go func(idx int, target string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			label := fmt.Sprintf("[%d/%d] ", idx+1, len(targets))
+			res := processSingleTarget(target, firstOnly, ipv4Only, ipv6Only, timeout, tracker, label)
+			results[idx] = res
+		}(i, raw)
 	}
+
+	wg.Wait()
+	return results
 }
 
-func processTarget(raw string, firstOnly bool, timeout time.Duration, tracker *ProgressTracker, prefixLabel string) LookupResult {
+func processSingleTarget(raw string, firstOnly, ipv4Only, ipv6Only bool, timeout time.Duration, tracker *ProgressTracker, prefixLabel string) LookupResult {
 	res := LookupResult{Input: raw}
 
-	tracker.Update(5, 100, prefixLabel+"Извлечение домена...")
+	if tracker != nil {
+		tracker.Update(5, 100, prefixLabel+"Извлечение домена...")
+	}
 	domain, err := extractDomain(raw)
 	if err != nil {
 		res.Error = err.Error()
@@ -368,18 +201,20 @@ func processTarget(raw string, firstOnly bool, timeout time.Duration, tracker *P
 	}
 	res.Domain = domain
 
-	tracker.Update(15, 100, prefixLabel+fmt.Sprintf("Локальный DNS-резолв для %s...", domain))
+	if tracker != nil {
+		tracker.Update(15, 100, prefixLabel+fmt.Sprintf("Локальный DNS-резолв для %s...", domain))
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	ips, err := resolveLocalIPv4(ctx, domain)
+	ips, err := resolveLocalIPs(ctx, domain, ipv4Only, ipv6Only)
 	if err != nil {
 		res.Error = fmt.Sprintf("не удалось разрешить домен через локальный DNS: %v", err)
 		return res
 	}
 	if len(ips) == 0 {
-		res.Error = "локальный DNS не вернул ни одного IPv4-адреса (A-записи)"
+		res.Error = "локальный DNS не вернул ни одного подходящего IP-адреса"
 		return res
 	}
 	if firstOnly && len(ips) > 1 {
@@ -392,14 +227,22 @@ func processTarget(raw string, firstOnly bool, timeout time.Duration, tracker *P
 		nextBasePct := 20 + int(float64(i+1)/float64(totalIPs)*75.0)
 
 		ipLabel := fmt.Sprintf("%s(%d/%d: %s) ", prefixLabel, i+1, totalIPs, ip.String())
-		info := lookupASNWithProgress(ip, timeout, tracker, ipLabel, basePct, nextBasePct)
+		info := lookupASN(ip, timeout, func(status string) {
+			if tracker != nil {
+				midPct := basePct + (nextBasePct-basePct)/2
+				tracker.Update(midPct, 100, ipLabel+status)
+			}
+		})
 		res.Records = append(res.Records, info)
 	}
 
-	tracker.Update(100, 100, prefixLabel+"Готово.")
+	if tracker != nil {
+		tracker.Update(100, 100, prefixLabel+"Готово.")
+	}
 	return res
 }
 
+// extractDomain извлекает имя хоста или IP из доменного имени или URL любого формата.
 func extractDomain(input string) (string, error) {
 	s := strings.TrimSpace(input)
 	s = strings.Trim(s, `"'`)
@@ -422,6 +265,11 @@ func extractDomain(input string) (string, error) {
 		}
 		host = u.Hostname()
 	} else {
+		// Если это голый IPv6-адрес (например ::1 или 2001:db8::1)
+		if parsed := net.ParseIP(s); parsed != nil {
+			return parsed.String(), nil
+		}
+
 		u, err := url.Parse("http://" + s)
 		if err == nil && u.Hostname() != "" {
 			host = u.Hostname()
@@ -434,6 +282,10 @@ func extractDomain(input string) (string, error) {
 	host = strings.TrimSuffix(host, ".")
 	host = strings.ToLower(host)
 
+	// Удаление квадратных скобок для IPv6 хостов [::1]
+	host = strings.TrimPrefix(host, "[")
+	host = strings.TrimSuffix(host, "]")
+
 	if host == "" {
 		return "", errors.New("не удалось выделить домен из введенной строки")
 	}
@@ -444,317 +296,42 @@ func extractDomain(input string) (string, error) {
 	return host, nil
 }
 
-func resolveLocalIPv4(ctx context.Context, domain string) ([]net.IP, error) {
+// resolveLocalIPs разрешает имя через системный локальный DNS ОС с поддержкой IPv4 и IPv6.
+func resolveLocalIPs(ctx context.Context, domain string, ipv4Only, ipv6Only bool) ([]net.IP, error) {
 	if parsed := net.ParseIP(domain); parsed != nil {
-		v4 := parsed.To4()
-		if v4 == nil {
-			return nil, errors.New("указан IPv6-адрес, поддерживается IPv4")
+		isV4 := parsed.To4() != nil
+		if ipv4Only && !isV4 {
+			return nil, errors.New("указан IPv6, но включен флаг только IPv4 (-4)")
 		}
-		return []net.IP{v4}, nil
+		if ipv6Only && isV4 {
+			return nil, errors.New("указан IPv4, но включен флаг только IPv6 (-6)")
+		}
+		return []net.IP{parsed}, nil
+	}
+
+	network := "ip"
+	if ipv4Only {
+		network = "ip4"
+	} else if ipv6Only {
+		network = "ip6"
 	}
 
 	resolver := &net.Resolver{PreferGo: false}
-	ips, err := resolver.LookupIP(ctx, "ip4", domain)
+	ips, err := resolver.LookupIP(ctx, network, domain)
 	if err != nil {
 		return nil, err
 	}
 
 	seen := make(map[string]bool, len(ips))
 	unique := make([]net.IP, 0, len(ips))
+
+	// Сначала собираем IPv4, затем IPv6 (если не задан фильтр)
 	for _, ip := range ips {
-		v4 := ip.To4()
-		if v4 == nil {
-			continue
-		}
-		key := v4.String()
+		key := ip.String()
 		if !seen[key] {
 			seen[key] = true
-			unique = append(unique, v4)
+			unique = append(unique, ip)
 		}
 	}
 	return unique, nil
-}
-
-var specialNetworks = func() []struct {
-	net  *net.IPNet
-	name string
-} {
-	defs := []struct {
-		cidr string
-		name string
-	}{
-		{"10.0.0.0/8", "Private Network (RFC 1918)"},
-		{"172.16.0.0/12", "Private Network (RFC 1918)"},
-		{"192.168.0.0/16", "Private Network (RFC 1918)"},
-		{"127.0.0.0/8", "Loopback (RFC 1122)"},
-		{"169.254.0.0/16", "Link-Local (RFC 3927)"},
-		{"100.64.0.0/10", "Carrier-Grade NAT (RFC 6598)"},
-		{"192.0.2.0/24", "TEST-NET-1 (RFC 5737)"},
-		{"198.51.100.0/24", "TEST-NET-2 (RFC 5737)"},
-		{"203.0.113.0/24", "TEST-NET-3 (RFC 5737)"},
-		{"0.0.0.0/8", "Current Network (RFC 1122)"},
-	}
-	out := make([]struct {
-		net  *net.IPNet
-		name string
-	}, 0, len(defs))
-	for _, d := range defs {
-		_, ipnet, err := net.ParseCIDR(d.cidr)
-		if err == nil {
-			out = append(out, struct {
-				net  *net.IPNet
-				name string
-			}{net: ipnet, name: d.name})
-		}
-	}
-	return out
-}()
-
-func lookupASNWithProgress(ip net.IP, totalTimeout time.Duration, tracker *ProgressTracker, label string, startPct, endPct int) ASNInfo {
-	v4 := ip.To4()
-	ipStr := v4.String()
-
-	tracker.Update(startPct, 100, label+"проверка локальных сетей (RFC 1918/Loopback)...")
-	for _, sp := range specialNetworks {
-		if sp.net.Contains(v4) {
-			tracker.Update(endPct, 100, label+"локальная сеть: "+sp.name)
-			return ASNInfo{
-				IP:     ipStr,
-				Prefix: sp.net.String(),
-				ASN:    "N/A",
-				ASName: sp.name,
-				Source: "local-range",
-			}
-		}
-	}
-
-	tracker.Update(startPct+(endPct-startPct)/5, 100, label+"проверка кэша префиксов...")
-	cachedInfo, hasCached := findCoveringPrefix(v4)
-
-	dnsStep := startPct + (endPct-startPct)*2/5
-	tracker.Update(dnsStep, 100, label+"запрос к Team Cymru DNS TXT...")
-
-	dnsTimeout := 3 * time.Second
-	if totalTimeout < dnsTimeout {
-		dnsTimeout = totalTimeout
-	}
-	dnsCtx, dnsCancel := context.WithTimeout(context.Background(), dnsTimeout)
-	info, err := lookupCymruDNS(dnsCtx, v4)
-	dnsCancel()
-	if err == nil && info.ASN != "" {
-		addPrefixToCache(info)
-		tracker.Update(endPct, 100, label+fmt.Sprintf("найдено в Cymru DNS: %s (%s)", info.ASN, info.Prefix))
-		return info
-	}
-
-	httpStep := startPct + (endPct-startPct)*3/5
-	tracker.Update(httpStep, 100, label+"резерв: запрос к HTTPS API RIPEstat...")
-
-	httpTimeout := 4 * time.Second
-	if totalTimeout < httpTimeout {
-		httpTimeout = totalTimeout
-	}
-	httpCtx, httpCancel := context.WithTimeout(context.Background(), httpTimeout)
-	info, err = lookupRIPEStat(httpCtx, v4)
-	httpCancel()
-	if err == nil && info.ASN != "" {
-		addPrefixToCache(info)
-		tracker.Update(endPct, 100, label+fmt.Sprintf("найдено в RIPEstat: %s (%s)", info.ASN, info.Prefix))
-		return info
-	}
-
-	if hasCached {
-		tracker.Update(endPct, 100, label+fmt.Sprintf("покрыт префиксом из кэша: %s (%s)", cachedInfo.ASN, cachedInfo.Prefix))
-		return cachedInfo
-	}
-
-	whoisStep := startPct + (endPct-startPct)*4/5
-	tracker.Update(whoisStep, 100, label+"резерв: запрос WHOIS cymru:43...")
-
-	whoisTimeout := 2 * time.Second
-	if totalTimeout < whoisTimeout {
-		whoisTimeout = totalTimeout
-	}
-	whoisCtx, whoisCancel := context.WithTimeout(context.Background(), whoisTimeout)
-	info, err = lookupCymruWhois(whoisCtx, v4)
-	whoisCancel()
-	if err == nil && info.ASN != "" {
-		addPrefixToCache(info)
-		tracker.Update(endPct, 100, label+fmt.Sprintf("найдено в WHOIS: %s (%s)", info.ASN, info.Prefix))
-		return info
-	}
-
-	tracker.Update(endPct, 100, label+"информация о префиксе и AS не найдена")
-	return ASNInfo{
-		IP:     ipStr,
-		Prefix: "не определен",
-		ASN:    "не определен",
-		ASName: "не определено",
-	}
-}
-
-func lookupCymruDNS(ctx context.Context, v4 net.IP) (ASNInfo, error) {
-	reversed := fmt.Sprintf("%d.%d.%d.%d.origin.asn.cymru.com", v4[3], v4[2], v4[1], v4[0])
-	resolver := &net.Resolver{PreferGo: false}
-
-	txts, err := resolver.LookupTXT(ctx, reversed)
-	if err != nil || len(txts) == 0 {
-		return ASNInfo{}, fmt.Errorf("cymru origin lookup failed: %w", err)
-	}
-
-	bestMask := -1
-	var bestASN, bestPrefix string
-
-	for _, txt := range txts {
-		parts := strings.Split(txt, "|")
-		if len(parts) < 2 {
-			continue
-		}
-		asnField := strings.TrimSpace(parts[0])
-		prefixField := strings.TrimSpace(parts[1])
-
-		asnTokens := strings.Fields(asnField)
-		if len(asnTokens) == 0 {
-			continue
-		}
-		asnNum := strings.TrimPrefix(strings.ToUpper(asnTokens[0]), "AS")
-
-		maskLen := 0
-		if slashIdx := strings.IndexByte(prefixField, '/'); slashIdx != -1 {
-			if m, err := strconv.Atoi(prefixField[slashIdx+1:]); err == nil {
-				maskLen = m
-			}
-		}
-
-		if maskLen > bestMask {
-			bestMask = maskLen
-			bestASN = asnNum
-			bestPrefix = prefixField
-		}
-	}
-
-	if bestASN == "" {
-		return ASNInfo{}, errors.New("empty ASN in cymru TXT")
-	}
-
-	asName := "неизвестно"
-	asQuery := fmt.Sprintf("AS%s.asn.cymru.com", bestASN)
-	if asTxts, err := resolver.LookupTXT(ctx, asQuery); err == nil && len(asTxts) > 0 {
-		parts := strings.Split(asTxts[0], "|")
-		if len(parts) >= 5 {
-			name := strings.TrimSpace(parts[4])
-			if name != "" {
-				asName = name
-			}
-		}
-	}
-
-	return ASNInfo{
-		IP:     v4.String(),
-		Prefix: bestPrefix,
-		ASN:    "AS" + bestASN,
-		ASName: asName,
-		Source: "cymru-dns",
-	}, nil
-}
-
-func lookupRIPEStat(ctx context.Context, v4 net.IP) (ASNInfo, error) {
-	endpoint := fmt.Sprintf("https://stat.ripe.net/data/prefix-overview/data.json?resource=%s", url.QueryEscape(v4.String()))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return ASNInfo{}, err
-	}
-	req.Header.Set("User-Agent", "ipasn-cli/1.4")
-
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return ASNInfo{}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return ASNInfo{}, fmt.Errorf("ripestat status %d", resp.StatusCode)
-	}
-
-	var payload struct {
-		Data struct {
-			Resource string `json:"resource"`
-			ASNs     []struct {
-				ASN    int    `json:"asn"`
-				Holder string `json:"holder"`
-			} `json:"asns"`
-		} `json:"data"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return ASNInfo{}, err
-	}
-	if payload.Data.Resource == "" || len(payload.Data.ASNs) == 0 {
-		return ASNInfo{}, errors.New("no ASN data in ripestat")
-	}
-
-	first := payload.Data.ASNs[0]
-	holder := strings.TrimSpace(first.Holder)
-	if holder == "" {
-		holder = "неизвестно"
-	}
-
-	return ASNInfo{
-		IP:     v4.String(),
-		Prefix: payload.Data.Resource,
-		ASN:    fmt.Sprintf("AS%d", first.ASN),
-		ASName: holder,
-		Source: "ripestat",
-	}, nil
-}
-
-func lookupCymruWhois(ctx context.Context, v4 net.IP) (ASNInfo, error) {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", "whois.cymru.com:43")
-	if err != nil {
-		return ASNInfo{}, err
-	}
-	defer conn.Close()
-
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
-
-	query := fmt.Sprintf(" -v %s\r\n", v4.String())
-	if _, err := io.WriteString(conn, query); err != nil {
-		return ASNInfo{}, err
-	}
-
-	scanner := bufio.NewScanner(conn)
-	headerSkipped := false
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		if !headerSkipped && strings.HasPrefix(strings.ToUpper(line), "AS") && strings.Contains(line, "BGP Prefix") {
-			headerSkipped = true
-			continue
-		}
-		parts := strings.Split(line, "|")
-		if len(parts) >= 7 {
-			asn := strings.TrimSpace(parts[0])
-			prefix := strings.TrimSpace(parts[2])
-			asName := strings.TrimSpace(parts[6])
-			if asn != "" && asn != "NA" {
-				if !strings.HasPrefix(strings.ToUpper(asn), "AS") {
-					asn = "AS" + asn
-				}
-				return ASNInfo{
-					IP:     v4.String(),
-					Prefix: prefix,
-					ASN:    asn,
-					ASName: asName,
-					Source: "cymru-whois",
-				}, nil
-			}
-		}
-	}
-	return ASNInfo{}, errors.New("cymru whois returned no data")
 }

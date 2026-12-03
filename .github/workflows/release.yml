@@ -25,6 +25,10 @@ jobs:
         with:
           go-version: '1.25'
 
+      - name: Run unit tests
+        run: |
+          go test -v ./...
+
       # GitHub САМ собирает .exe в облаке
       - name: Compile Windows x64 executable
         env:
@@ -32,12 +36,12 @@ jobs:
           GOARCH: amd64
           CGO_ENABLED: 0
         run: |
-          go build -ldflags="-s -w" -o ipasn.exe main.go
+          go build -ldflags="-s -w" -o ipasn.exe .
 
       - name: Package ZIP archive
         shell: powershell
         run: |
-          Compress-Archive -Path ipasn.exe, README.md -DestinationPath ipasn-windows-amd64.zip
+          Compress-Archive -Path ipasn.exe, README.md, LICENSE -DestinationPath ipasn-windows-amd64.zip
 
       # 1. Прикрепляем готовый exe к сборке (доступен для скачивания во вкладке Actions)
       - name: Upload Build Artifacts
