@@ -15,7 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 // ASNInfo хранит информацию о маршрутизации IPv4-адреса.
@@ -99,9 +101,66 @@ func findCoveringPrefix(ip net.IP) (ASNInfo, bool) {
 	return ASNInfo{}, false
 }
 
-// ProgressTracker отвечает за отображение динамического прогресс-бара и текущего действия в Stderr.
+// ColorScheme содержит ANSI-цвета оформления.
+type ColorScheme struct {
+	Reset   string
+	Dim     string
+	Gray    string
+	Red     string
+	Green   string
+	Yellow  string
+	Cyan    string
+	Magenta string
+	White   string
+	Bold    string
+}
+
+func initColors(enabled bool) ColorScheme {
+	if !enabled {
+		return ColorScheme{}
+	}
+	return ColorScheme{
+		Reset:   "\033[0m",
+		Dim:     "\033[2m",
+		Gray:    "\033[90m",
+		Red:     "\033[1;31m",
+		Green:   "\033[1;32m",
+		Yellow:  "\033[1;33m",
+		Cyan:    "\033[1;36m",
+		Magenta: "\033[1;35m",
+		White:   "\033[1;37m",
+		Bold:    "\033[1m",
+	}
+}
+
+// enableWindowsVT включает поддержку виртуального терминала (ANSI-цветов) в консоли Windows.
+func enableWindowsVT() {
+	kernel32 := syscall.NewLazyDLL("kernel32.dll")
+	setConsoleMode := kernel32.NewProc("SetConsoleMode")
+	getConsoleMode := kernel32.NewProc("GetConsoleMode")
+
+	for _, fd := range []uintptr{os.Stdout.Fd(), os.Stderr.Fd()} {
+		var mode uint32
+		r, _, _ := getConsoleMode.Call(fd, uintptr(unsafe.Pointer(&mode)))
+		if r != 0 {
+			const enableVirtualTerminalProcessing = 0x0004
+			setConsoleMode.Call(fd, uintptr(mode|enableVirtualTerminalProcessing))
+		}
+	}
+}
+
+func isTerminal(f *os.File) bool {
+	stat, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (stat.Mode() & os.ModeCharDevice) != 0
+}
+
+// ProgressTracker отвечает за динамический прогресс-бар и лог текущего действия.
 type ProgressTracker struct {
 	enabled bool
+	colors  ColorScheme
 	mu      sync.Mutex
 	lastLen int
 }
@@ -129,22 +188,28 @@ func (p *ProgressTracker) Update(current, total int, message string) {
 			filled = barWidth
 		}
 	}
-	bar := strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
 
-	line := fmt.Sprintf("[%s] %3d%% | %s", bar, pct, message)
-	runes := []rune(line)
-	if len(runes) > 85 {
-		line = string(runes[:82]) + "..."
-		runes = []rune(line)
+	c := p.colors
+	bar := c.Green + strings.Repeat("█", filled) + c.Gray + strings.Repeat("░", barWidth-filled) + c.Reset
+	pctStr := fmt.Sprintf("%s%3d%%%s", c.Yellow, pct, c.Reset)
+
+	rawLine := fmt.Sprintf("[%s] %3d%% | %s", strings.Repeat("█", filled)+strings.Repeat("░", barWidth-filled), pct, message)
+	rawRunes := []rune(rawLine)
+	if len(rawRunes) > 85 {
+		message = string([]rune(message)[:len([]rune(message))-(len(rawRunes)-82)]) + "..."
+		rawLine = fmt.Sprintf("[%s] %3d%% | %s", strings.Repeat("█", filled)+strings.Repeat("░", barWidth-filled), pct, message)
+		rawRunes = []rune(rawLine)
 	}
+
+	displayLine := fmt.Sprintf("%s[%s%s] %s %s|%s %s%s%s", c.Gray, c.Reset, bar, pctStr, c.Gray, c.Reset, c.Cyan, message, c.Reset)
 
 	pad := ""
-	if len(runes) < p.lastLen {
-		pad = strings.Repeat(" ", p.lastLen-len(runes))
+	if len(rawRunes) < p.lastLen {
+		pad = strings.Repeat(" ", p.lastLen-len(rawRunes))
 	}
-	p.lastLen = len(runes)
+	p.lastLen = len(rawRunes)
 
-	fmt.Fprintf(os.Stderr, "\r%s%s", line, pad)
+	fmt.Fprintf(os.Stderr, "\r%s%s", displayLine, pad)
 }
 
 func (p *ProgressTracker) Clear() {
@@ -154,7 +219,7 @@ func (p *ProgressTracker) Clear() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.lastLen > 0 {
-		fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", p.lastLen))
+		fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", p.lastLen+15))
 		p.lastLen = 0
 	}
 }
@@ -164,12 +229,14 @@ func main() {
 		jsonOut    bool
 		firstOnly  bool
 		noProgress bool
+		noColor    bool
 		timeout    time.Duration
 	)
 
 	flag.BoolVar(&jsonOut, "json", false, "Вывод результата в формате JSON")
 	flag.BoolVar(&firstOnly, "first", false, "Показывать только первый найденный IPv4-адрес")
-	flag.BoolVar(&noProgress, "no-progress", false, "Отключить отображение прогресс-бара и лога действий")
+	flag.BoolVar(&noProgress, "no-progress", false, "Отключить прогресс-бар и лог действий")
+	flag.BoolVar(&noColor, "no-color", false, "Отключить цветовое выделение вывода")
 	flag.DurationVar(&timeout, "timeout", 10*time.Second, "Таймаут на запросы (например, 5s, 10s)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Использование:\n")
@@ -185,8 +252,20 @@ func main() {
 	}
 	flag.Parse()
 
-	// Прогресс-бар выводим в stderr, если он не отключен пользователем
-	tracker := &ProgressTracker{enabled: !noProgress}
+	enableWindowsVT()
+
+	// Цвета включены, если не задан флаг -no-color, переменная NO_COLOR и вывод в терминал
+	colorsEnabled := !noColor && os.Getenv("NO_COLOR") == "" && !jsonOut
+	if !isTerminal(os.Stdout) && !jsonOut {
+		// При перенаправлении в файл отключаем цвет
+		colorsEnabled = false
+	}
+	colors := initColors(colorsEnabled)
+
+	tracker := &ProgressTracker{
+		enabled: !noProgress && isTerminal(os.Stderr),
+		colors:  initColors(!noColor && os.Getenv("NO_COLOR") == ""),
+	}
 
 	args := flag.Args()
 	if len(args) > 0 {
@@ -206,9 +285,9 @@ func main() {
 				results = append(results, res)
 			} else {
 				if i > 0 {
-					fmt.Println(strings.Repeat("-", 60))
+					fmt.Println(colors.Gray + strings.Repeat("-", 60) + colors.Reset)
 				}
-				printResult(res)
+				printResult(res, colors)
 			}
 		}
 		if jsonOut {
@@ -223,21 +302,20 @@ func main() {
 		return
 	}
 
-	// Интерактивный режим или чтение из pipe/stdin
+	// Интерактивный режим
 	stat, _ := os.Stdin.Stat()
 	isInteractive := (stat.Mode() & os.ModeCharDevice) != 0
 
 	scanner := bufio.NewScanner(os.Stdin)
 	if isInteractive {
-		fmt.Println("Утилита определения IP, IPv4-префикса и AS по домену или URL")
-		fmt.Println("Для выхода нажмите Enter на пустой строке или Ctrl+C.")
-		fmt.Println()
+		fmt.Printf("%sУтилита определения IP, IPv4-префикса и AS по домену или URL%s\n", colors.Bold, colors.Reset)
+		fmt.Printf("%sДля выхода нажмите Enter на пустой строке или Ctrl+C.%s\n\n", colors.Gray, colors.Reset)
 	}
 
 	var pipedResults []LookupResult
 	for {
 		if isInteractive {
-			fmt.Print("Введите домен или URL: ")
+			fmt.Printf("%sВведите домен или URL: %s", colors.Yellow, colors.Reset)
 		}
 		if !scanner.Scan() {
 			break
@@ -263,7 +341,7 @@ func main() {
 			enc.SetEscapeHTML(false)
 			_ = enc.Encode(res)
 		} else {
-			printResult(res)
+			printResult(res, colors)
 			if isInteractive {
 				fmt.Println()
 			}
@@ -278,29 +356,26 @@ func main() {
 	}
 }
 
-func printResult(res LookupResult) {
+func printResult(res LookupResult, c ColorScheme) {
 	if res.Error != "" {
 		if res.Domain != "" {
-			fmt.Fprintf(os.Stderr, "Домен:       %s\n", res.Domain)
+			fmt.Fprintf(os.Stderr, "%sДомен:       %s%s%s\n", c.Gray, c.Cyan, res.Domain, c.Reset)
 		}
-		fmt.Fprintf(os.Stderr, "Ошибка:      %s\n", res.Error)
+		fmt.Fprintf(os.Stderr, "%sОшибка:      %s%s%s\n", c.Red, c.Bold, res.Error, c.Reset)
 		return
 	}
 
-	fmt.Printf("Домен:       %s\n", res.Domain)
+	fmt.Printf("%sДомен:       %s%s%s\n", c.Gray, c.Cyan, res.Domain, c.Reset)
 	for idx, rec := range res.Records {
+		indent := ""
 		if len(res.Records) > 1 {
-			fmt.Printf("  [%d]\n", idx+1)
-			fmt.Printf("  IP:          %s\n", rec.IP)
-			fmt.Printf("  IPv4 Prefix: %s\n", rec.Prefix)
-			fmt.Printf("  AS Number:   %s\n", rec.ASN)
-			fmt.Printf("  AS Name:     %s\n", rec.ASName)
-		} else {
-			fmt.Printf("IP:          %s\n", rec.IP)
-			fmt.Printf("IPv4 Prefix: %s\n", rec.Prefix)
-			fmt.Printf("AS Number:   %s\n", rec.ASN)
-			fmt.Printf("AS Name:     %s\n", rec.ASName)
+			indent = "  "
+			fmt.Printf("%s  [%d]%s\n", c.Gray, idx+1, c.Reset)
 		}
+		fmt.Printf("%s%sIP:          %s%s%s\n", indent, c.Gray, c.Green, rec.IP, c.Reset)
+		fmt.Printf("%s%sIPv4 Prefix: %s%s%s\n", indent, c.Gray, c.Yellow, rec.Prefix, c.Reset)
+		fmt.Printf("%s%sAS Number:   %s%s%s\n", indent, c.Gray, c.Magenta, rec.ASN, c.Reset)
+		fmt.Printf("%s%sAS Name:     %s%s%s\n", indent, c.Gray, c.White, rec.ASName, c.Reset)
 	}
 }
 
@@ -461,7 +536,6 @@ func lookupASNWithProgress(ip net.IP, totalTimeout time.Duration, tracker *Progr
 	v4 := ip.To4()
 	ipStr := v4.String()
 
-	// 1. Проверяем локальные и служебные диапазоны
 	tracker.Update(startPct, 100, label+"проверка локальных сетей (RFC 1918/Loopback)...")
 	for _, sp := range specialNetworks {
 		if sp.net.Contains(v4) {
@@ -476,11 +550,9 @@ func lookupASNWithProgress(ip net.IP, totalTimeout time.Duration, tracker *Progr
 		}
 	}
 
-	// 2. Проверяем кэш уже найденных префиксов
 	tracker.Update(startPct+(endPct-startPct)/5, 100, label+"проверка кэша префиксов...")
 	cachedInfo, hasCached := findCoveringPrefix(v4)
 
-	// 3. Быстрый DNS-запрос к Team Cymru
 	dnsStep := startPct + (endPct-startPct)*2/5
 	tracker.Update(dnsStep, 100, label+"запрос к Team Cymru DNS TXT...")
 
@@ -497,7 +569,6 @@ func lookupASNWithProgress(ip net.IP, totalTimeout time.Duration, tracker *Progr
 		return info
 	}
 
-	// 4. Резервный HTTPS REST API RIPEstat
 	httpStep := startPct + (endPct-startPct)*3/5
 	tracker.Update(httpStep, 100, label+"резерв: запрос к HTTPS API RIPEstat...")
 
@@ -514,13 +585,11 @@ func lookupASNWithProgress(ip net.IP, totalTimeout time.Duration, tracker *Progr
 		return info
 	}
 
-	// 5. Покрытие префиксом из кэша
 	if hasCached {
 		tracker.Update(endPct, 100, label+fmt.Sprintf("покрыт префиксом из кэша: %s (%s)", cachedInfo.ASN, cachedInfo.Prefix))
 		return cachedInfo
 	}
 
-	// 6. Резервный WHOIS порт 43
 	whoisStep := startPct + (endPct-startPct)*4/5
 	tracker.Update(whoisStep, 100, label+"резерв: запрос WHOIS cymru:43...")
 
@@ -546,7 +615,6 @@ func lookupASNWithProgress(ip net.IP, totalTimeout time.Duration, tracker *Progr
 	}
 }
 
-// lookupCymruDNS определяет BGP-префикс и ASN через DNS TXT-записи origin.asn.cymru.com.
 func lookupCymruDNS(ctx context.Context, v4 net.IP) (ASNInfo, error) {
 	reversed := fmt.Sprintf("%d.%d.%d.%d.origin.asn.cymru.com", v4[3], v4[2], v4[1], v4[0])
 	resolver := &net.Resolver{PreferGo: false}
@@ -612,14 +680,13 @@ func lookupCymruDNS(ctx context.Context, v4 net.IP) (ASNInfo, error) {
 	}, nil
 }
 
-// lookupRIPEStat запрашивает данные префикса и AS через HTTPS API RIPEstat.
 func lookupRIPEStat(ctx context.Context, v4 net.IP) (ASNInfo, error) {
 	endpoint := fmt.Sprintf("https://stat.ripe.net/data/prefix-overview/data.json?resource=%s", url.QueryEscape(v4.String()))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return ASNInfo{}, err
 	}
-	req.Header.Set("User-Agent", "ipasn-cli/1.2")
+	req.Header.Set("User-Agent", "ipasn-cli/1.3")
 
 	client := &http.Client{Timeout: 4 * time.Second}
 	resp, err := client.Do(req)
@@ -664,7 +731,6 @@ func lookupRIPEStat(ctx context.Context, v4 net.IP) (ASNInfo, error) {
 	}, nil
 }
 
-// lookupCymruWhois запрашивает whois.cymru.com:43 в качестве fallback.
 func lookupCymruWhois(ctx context.Context, v4 net.IP) (ASNInfo, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", "whois.cymru.com:43")
