@@ -1,7 +1,9 @@
-name: Build & Release Windows x64
+name: Automated Windows x64 Build & Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
@@ -10,20 +12,20 @@ permissions:
   contents: write
 
 jobs:
-  release-windows:
-    name: Build Windows x64
+  build:
+    name: Build ipasn.exe (Windows x64)
     runs-on: windows-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout source code
         uses: actions/checkout@v4
 
-      - name: Setup Go
+      - name: Setup Go compiler
         uses: actions/setup-go@v5
         with:
           go-version: '1.25'
-          check-latest: true
 
+      # GitHub САМ собирает .exe в облаке
       - name: Compile Windows x64 executable
         env:
           GOOS: windows
@@ -32,18 +34,30 @@ jobs:
         run: |
           go build -ldflags="-s -w" -o ipasn.exe main.go
 
-      - name: Package Release ZIP
+      - name: Package ZIP archive
         shell: powershell
         run: |
           Compress-Archive -Path ipasn.exe, README.md -DestinationPath ipasn-windows-amd64.zip
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      # 1. Прикрепляем готовый exe к сборке (доступен для скачивания во вкладке Actions)
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: Release ${{ github.ref_name }}
+          name: ipasn-windows-x64
+          path: |
+            ipasn.exe
+            ipasn-windows-amd64.zip
+
+      # 2. Если это тег (v*) или коммит в main, автоматически публикуем/обновляем Release
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Release {0}', github.ref_name) || 'Latest Build (Windows x64)' }}
           files: |
             ipasn.exe
             ipasn-windows-amd64.zip
           generate_release_notes: true
           draft: false
-          prerelease: false
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
