@@ -1,0 +1,49 @@
+name: Build & Release Windows x64
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          check-latest: true
+
+      - name: Compile Windows x64 executable
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: 0
+        run: |
+          go build -ldflags="-s -w" -o ipasn.exe main.go
+
+      - name: Package Release ZIP
+        shell: powershell
+        run: |
+          Compress-Archive -Path ipasn.exe, README.md -DestinationPath ipasn-windows-amd64.zip
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Release ${{ github.ref_name }}
+          files: |
+            ipasn.exe
+            ipasn-windows-amd64.zip
+          generate_release_notes: true
+          draft: false
+          prerelease: false
