@@ -1,0 +1,18 @@
+# Исполняемые файлы
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Временные файлы и бинарники Go
+/bin/
+/dist/
+*.test
+*.out
+
+# IDE и редакторы
+.idea/
+.vscode/
+*.swp
+*.swo
