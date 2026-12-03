@@ -1,4 +1,4 @@
-name: Automated Windows x64 Build & Release
+name: CI & Automated Release
 
 on:
   push:
@@ -6,14 +6,50 @@ on:
       - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build ipasn.exe (Windows x64)
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests (with race detector)
+        if: runner.os != 'Windows'
+        run: go test -v -race ./...
+
+      - name: Run unit tests (Windows)
+        if: runner.os == 'Windows'
+        run: go test -v ./...
+
+      - name: Test build
+        run: go build -v .
+
+  release:
+    name: Build & Publish Release
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/') || (github.ref == 'refs/heads/main' && github.event_name == 'push')
     runs-on: windows-latest
 
     steps:
@@ -25,11 +61,7 @@ jobs:
         with:
           go-version: '1.25'
 
-      - name: Run unit tests
-        run: |
-          go test -v ./...
-
-      # GitHub САМ собирает .exe в облаке
+      # Windows x64
       - name: Compile Windows x64 executable
         env:
           GOOS: windows
@@ -38,30 +70,65 @@ jobs:
         run: |
           go build -ldflags="-s -w" -o ipasn.exe .
 
-      - name: Package ZIP archive
+      # Linux amd64
+      - name: Compile Linux x64 binary
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: 0
+        run: |
+          go build -ldflags="-s -w" -o ipasn-linux-amd64 .
+
+      # macOS Universal / amd64
+      - name: Compile macOS amd64 binary
+        env:
+          GOOS: darwin
+          GOARCH: amd64
+          CGO_ENABLED: 0
+        run: |
+          go build -ldflags="-s -w" -o ipasn-darwin-amd64 .
+
+      - name: Compile macOS arm64 binary
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+          CGO_ENABLED: 0
+        run: |
+          go build -ldflags="-s -w" -o ipasn-darwin-arm64 .
+
+      - name: Package Archives
         shell: powershell
         run: |
           Compress-Archive -Path ipasn.exe, README.md, LICENSE -DestinationPath ipasn-windows-amd64.zip
+          Compress-Archive -Path ipasn-linux-amd64, README.md, LICENSE -DestinationPath ipasn-linux-amd64.zip
+          Compress-Archive -Path ipasn-darwin-amd64, ipasn-darwin-arm64, README.md, LICENSE -DestinationPath ipasn-darwin.zip
 
-      # 1. Прикрепляем готовый exe к сборке (доступен для скачивания во вкладке Actions)
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ipasn-windows-x64
+          name: ipasn-binaries
           path: |
             ipasn.exe
             ipasn-windows-amd64.zip
+            ipasn-linux-amd64
+            ipasn-linux-amd64.zip
+            ipasn-darwin-amd64
+            ipasn-darwin-arm64
+            ipasn-darwin.zip
 
-      # 2. Если это тег (v*) или коммит в main, автоматически публикуем/обновляем Release
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Release {0}', github.ref_name) || 'Latest Build (Windows x64)' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Release {0}', github.ref_name) || 'Latest Build' }}
           files: |
             ipasn.exe
             ipasn-windows-amd64.zip
+            ipasn-linux-amd64
+            ipasn-linux-amd64.zip
+            ipasn-darwin-amd64
+            ipasn-darwin-arm64
+            ipasn-darwin.zip
           generate_release_notes: true
           draft: false
           prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}

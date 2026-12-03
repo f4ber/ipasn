@@ -79,14 +79,14 @@ func (c *PrefixCache) Find(ip net.IP) (ASNInfo, bool) {
 	}
 
 	if found {
-		return ASNInfo{
-			IP:      ip.String(),
-			Prefix:  best.Prefix,
-			ASN:     best.ASN,
-			ASName:  best.ASName,
-			Source:  "prefix-cache (" + best.Prefix + ")",
-			IsLocal: false,
-		}, true
+		return newASNInfo(
+			ip.String(),
+			best.Prefix,
+			best.ASN,
+			best.ASName,
+			"prefix-cache ("+best.Prefix+")",
+			false,
+		), true
 	}
 	return ASNInfo{}, false
 }

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -20,6 +22,9 @@ func TestExtractDomain(t *testing.T) {
 		{"[2001:db8::1]:8080", "2001:db8::1", false},
 		{"http://[2001:db8::1]/path", "2001:db8::1", false},
 		{"2001:db8::1", "2001:db8::1", false},
+		{"[fe80::1%eth0]:8080", "fe80::1", false},
+		{"fe80::1%eth0", "fe80::1", false},
+		{"fe80::1%1", "fe80::1", false},
 		{"example.com.", "example.com", false},
 		{"https://example.com.", "example.com", false},
 		{"   example.com   ", "example.com", false},
@@ -37,5 +42,30 @@ func TestExtractDomain(t *testing.T) {
 		if got != tt.expected {
 			t.Errorf("extractDomain(%q) = %q; want %q", tt.input, got, tt.expected)
 		}
+	}
+}
+
+func TestJSONOutputCompatibility(t *testing.T) {
+	rec := newASNInfo("104.18.1.79", "104.18.0.0/20", "AS13335", "CLOUDFLARENET", "cymru-dns", false)
+	res := LookupResult{
+		Input:   "meduza.io",
+		Domain:  "meduza.io",
+		Records: []ASNInfo{rec},
+	}
+
+	bytes, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("failed to marshal JSON: %v", err)
+	}
+
+	rawJSON := string(bytes)
+	if !strings.Contains(rawJSON, `"prefix":"104.18.0.0/20"`) {
+		t.Errorf("missing prefix field in json: %s", rawJSON)
+	}
+	if !strings.Contains(rawJSON, `"ipv4_prefix":"104.18.0.0/20"`) {
+		t.Errorf("missing backward-compatible ipv4_prefix field in json: %s", rawJSON)
+	}
+	if strings.Contains(rawJSON, "не определен") {
+		t.Errorf("found Russian placeholder string in json: %s", rawJSON)
 	}
 }

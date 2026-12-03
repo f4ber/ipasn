@@ -136,7 +136,7 @@ func printResult(res LookupResult, c ColorScheme) {
 		}
 
 		fmt.Printf("%sIP:          %s%s%s\n", indent, c.IP, rec.IP, c.Reset)
-		fmt.Printf("%sIPv4/IPv6:   %s\n", indent, prefixVal)
+		fmt.Printf("%sPrefix:      %s\n", indent, prefixVal)
 		fmt.Printf("%sAS Number:   %s\n", indent, asnVal)
 		fmt.Printf("%sAS Name:     %s\n", indent, asNameVal)
 	}
